@@ -1,48 +1,117 @@
-// SPDX-License-Identifier: MIT
-import { withMetrics } from "@/lib/metrics-middleware";
+import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
+import { db } from '@/lib/db';
+import { scheduledPayments } from '@/lib/schema';
+import { eq, and } from 'drizzle-orm';
+import { getSession } from '@/lib/auth';
 
-import { successResponse, handleApiError, notFoundError, unauthorizedError } from "@/lib/api-response";
-import { getAuthContext } from "@/lib/auth-session";
-import { simulateContractCall, DEFAULT_CONTRACT_ID, CHAIN_READ_SOURCE } from "@/lib/contracts";
-import { nativeToScVal } from "@stellar/stellar-sdk";
-import { withRequestLogging } from "@/lib/request-logging";
+const editSchema = z.object({
+  amount: z.string().optional().refine(
+    (val) =>!val || (!isNaN(Number(val)) && Number(val) > 0),
+    { message: 'Amount must be a positive number' }
+  ),
+  scheduledAt: z.string().optional().refine(
+    (val) =>!val || new Date(val).getTime() > Date.now(),
+    { message: 'Scheduled date must be in the future' }
+  ),
+  memo: z.string().max(200).optional(),
+});
 
-/**
- * GET /api/recurring/[id] — single recurring payment lookup
- * Reads from OphirPayContract on-chain.
- */
-export const GET = withMetrics("GET /api/recurring/[id]", withRequestLogging(async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
+type RouteParams = { params: { id: string } };
+
+export async function GET(_req: NextRequest, { params }: RouteParams) {
+  const session = await getSession();
+  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+  const payment = await db.query.scheduledPayments.findFirst({
+    where: and(
+      eq(scheduledPayments.id, params.id),
+      eq(scheduledPayments.userId, session.userId)
+    ),
+  });
+
+  if (!payment) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  return NextResponse.json(payment);
+}
+
+export async function PATCH(req: NextRequest, { params }: RouteParams) {
+  const session = await getSession();
+  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
   try {
-    const auth = await getAuthContext(request);
-    if (!auth) {
-      return unauthorizedError(
-        "Authentication required. Connect your wallet or provide an API key."
-      );
+    const body = await req.json();
+    const parsed = editSchema.safeParse(body);
+
+    if (!parsed.success) {
+      return NextResponse.json({ error: parsed.error.flatten().fieldErrors }, { status: 400 });
     }
 
-    const { id } = await params;
-    const recurringId = parseInt(id, 10);
-
-    if (isNaN(recurringId)) {
-      return notFoundError("Invalid recurring payment ID");
+    if (Object.keys(parsed.data).length === 0) {
+      return NextResponse.json({ error: 'No fields to update' }, { status: 400 });
     }
 
-    const result = await simulateContractCall(
-      DEFAULT_CONTRACT_ID,
-      "get_recurring",
-      CHAIN_READ_SOURCE,
-      [nativeToScVal(recurringId, { type: "u64" })]
-    );
+    const existing = await db.query.scheduledPayments.findFirst({
+      where: and(
+        eq(scheduledPayments.id, params.id),
+        eq(scheduledPayments.userId, session.userId)
+      ),
+    });
 
-    if (result.status === "SIMULATION_FAILED" || !result.returnValue) {
-      return notFoundError(`Recurring payment ${id} not found`);
+    if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+
+    if (existing.status === 'executed') {
+      return NextResponse.json({ error: 'Cannot edit an executed payment' }, { status: 409 });
+    }
+    if (existing.status === 'cancelled') {
+      return NextResponse.json({ error: 'Cannot edit a cancelled payment' }, { status: 409 });
     }
 
-    return successResponse(result.returnValue);
-  } catch (err) {
-    return handleApiError(err, "GET /api/recurring/[id]");
+    const [updated] = await db
+     .update(scheduledPayments)
+     .set({
+       ...parsed.data,
+        status: 'scheduled',
+        editedAt: new Date(),
+        updatedAt: new Date(),
+      })
+     .where(eq(scheduledPayments.id, params.id))
+     .returning();
+
+    return NextResponse.json(updated);
+  } catch {
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
-}));
+}
+
+export async function DELETE(_req: NextRequest, { params }: RouteParams) {
+  const session = await getSession();
+  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+  const existing = await db.query.scheduledPayments.findFirst({
+    where: and(
+      eq(scheduledPayments.id, params.id),
+      eq(scheduledPayments.userId, session.userId)
+    ),
+  });
+
+  if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+
+  if (existing.status === 'executed') {
+    return NextResponse.json({ error: 'Cannot cancel an executed payment' }, { status: 409 });
+  }
+  if (existing.status === 'cancelled') {
+    return NextResponse.json({ error: 'Payment already cancelled' }, { status: 409 });
+  }
+
+  const [cancelled] = await db
+   .update(scheduledPayments)
+   .set({
+      status: 'cancelled',
+      cancelledAt: new Date(),
+      updatedAt: new Date(),
+    })
+   .where(eq(scheduledPayments.id, params.id))
+   .returning();
+
+  return NextResponse.json(cancelled);
+}
